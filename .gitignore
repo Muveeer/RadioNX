@@ -7,3 +7,8 @@ build/
 *.map
 .DS_Store
 Thumbs.db
+# Sysmodule build outputs
+sysmodule/build/
+*.nsp
+*.nso
+*.npdm

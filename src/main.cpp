@@ -2,6 +2,7 @@
 
 #define SWITCH 1
 #include <switch.h>
+#include "rnx_client.h"
 #include <sys/stat.h>
 #include <SDL.h>
 #include <SDL_ttf.h>
@@ -101,6 +102,20 @@ static Vec3 ll2v(float lon,float lat){
     return {cl*sinf(lo),sinf(la),cl*cosf(lo)};
 }
 static std::atomic<bool> gQuit{false};
+static std::atomic<bool> gBgMode{false};
+static bool gRnxReady = false;
+static void rnxStartService(){
+    (void)rnxLaunchService();
+    for(int i=0;i<40;i++){
+        if(R_SUCCEEDED(rnxInitialize())){
+            u32 version=0;
+            if(R_SUCCEEDED(rnxGetApiVersion(&version)) && version==RNX_API_VERSION){ gRnxReady=true; return; }
+            rnxExit();
+        }
+        svcSleepThread(100'000'000);
+    }
+    gRnxReady=false;
+}
 
 namespace Pal {
 const SDL_Color chip=C(0,0,0), card=C(255,255,255,6), cardHi=C(255,255,255,14);
@@ -792,7 +807,7 @@ struct Fav { std::string chId,title,place,placeId,country,url,cc; float lat=0,lo
 struct Preset { bool set=false; std::string chId,title,place,placeId,country,url,cc; float lat=0,lon=0; };
 struct State {
     std::vector<Fav> favs; float volume=.8f; Preset presets[6];
-    bool uiSounds=true,pauseHiss=true,autoNight=true; std::string lastDay,placesVer;
+    bool uiSounds=true,pauseHiss=true,autoNight=true,bgMode=false; std::string lastDay,placesVer;
 };
 static std::string chObj(const std::string& id,const std::string& title,const std::string& place,
                          const std::string& placeId,const std::string& country,const std::string& url,
@@ -829,6 +844,7 @@ static State loadState(){
         else if(k=="uiSounds")st.uiSounds=j.boolv();
         else if(k=="pauseHiss")st.pauseHiss=j.boolv();
         else if(k=="autoNight")st.autoNight=j.boolv();
+        else if(k=="bgMode")st.bgMode=j.boolv();
         else if(k=="lastDay")st.lastDay=j.str();
         else if(k=="placesVer")st.placesVer=j.str();
         else if(k=="favs"){
@@ -854,6 +870,7 @@ static void saveState(const State& st){
     o+=std::string(",\"uiSounds\":")+(st.uiSounds?"true":"false");
     o+=std::string(",\"pauseHiss\":")+(st.pauseHiss?"true":"false");
     o+=std::string(",\"autoNight\":")+(st.autoNight?"true":"false");
+    o+=std::string(",\"bgMode\":")+(st.bgMode?"true":"false");
     o+=",\"lastDay\":\""+jsonEsc(st.lastDay)+"\",\"placesVer\":\""+jsonEsc(st.placesVer)+"\"";
     o+=",\"favs\":[";
     for(size_t i=0;i<st.favs.size();i++){ const Fav& f=st.favs[i];
@@ -1053,6 +1070,21 @@ struct Player {
     std::vector<int64_t> candSeekSec;
     std::atomic<bool> liveOn{false};
     std::atomic<int64_t> liveDur{0}, livePhase{0};
+    std::atomic<bool> remote{false};
+    RnxStatus rstat{}; std::mutex rstatMtx;
+    std::atomic<bool> tlsNote{false};
+    bool remoteActive() const { return remote.load(); }
+    void remoteVolume(){ if(remote.load()) (void)rnxSetVolume(volume.load()); }
+    void detachRemote(){ if(remote.load()){ remote=false; rnxExit(); } }
+    void restartLocal(){
+        if(remote.load()) (void)rnxStop();
+        remote=false;
+        if(dev)SDL_LockAudioDevice(dev);
+        ring.assign((size_t)RATE*CH*2*4,0);head=tail=used=0;mon.assign(N,0);monPos=0;
+        if(dev)SDL_UnlockAudioDevice(dev);
+        run=true;buffering=true;paused=false;state=BUFFERING;
+        th=std::thread([this]{ try{loop();}catch(...){state=FAILED;buffering=false;} });
+    }
     static int intCB(void* op){
         Player* p=(Player*)op;
         if(!p->run.load()||gQuit.load())return 1;
@@ -1070,6 +1102,26 @@ struct Player {
         for(size_t i=0,n=urls.size();i<n;i++)
             if(urls[i].rfind("https://",0)==0)urls.push_back("http://"+urls[i].substr(8));
         cands=std::move(urls); candOffsets=std::move(offs); candSeekSec=std::move(secs);
+        if (gBgMode.load() && gRnxReady && !cands.empty()) {
+            RnxStationParams p{};
+            if (liveOn.load() && liveDur.load() > 0 && !candSeekSec.empty()) {
+                p.flags       = 1;
+                p.dur_sec     = liveDur.load();
+                p.seek_sec    = candSeekSec[0];
+                p.byte_offset = candOffsets.empty() ? 0 : candOffsets[0];
+                p.bytes_per_sec = (p.seek_sec > 0 && p.byte_offset > 0)
+                                  ? (p.byte_offset / p.seek_sec) : 16000;
+            }
+            if (R_SUCCEEDED(rnxSetStationEx(cands[0].c_str(), &p))) {
+                remote = true;
+                { std::lock_guard<std::mutex> lk(rstatMtx); rstat = RnxStatus{}; rstat.state = RNX_BUFFERING; }
+                buffering = true; paused = false; state = BUFFERING;
+                rnxSetVolume(volume.load());
+                if (sfx) { sfx->tuning = true; sfx->paused = false; sfx->trigger(Sfx::SWEEP); }
+                { std::lock_guard<std::mutex> lk(metaMtx); track.clear(); lastErr.clear(); history.clear(); }
+                return;
+            }
+        }
         if(dev)SDL_LockAudioDevice(dev);
         ring.assign((size_t)RATE*CH*2*4,0);head=tail=used=0;
         mon.assign(N,0);monPos=0;
@@ -1080,6 +1132,7 @@ struct Player {
         run=true;th=std::thread([this]{ try{ loop(); }catch(...){ state=FAILED; buffering=false; } });
     }
     void stop(){
+        if(remote.load()){ (void)rnxStop(); remote=false; }
         run=false; deadline.store(0);
         if(th.joinable())th.join();
         state=STOPPED; buffering=true;
@@ -1088,14 +1141,16 @@ struct Player {
     void togglePause(){
         if(state==STOPPED||state==FAILED)return;
         paused=!paused;
+        if(remote.load()){ if(paused.load()) (void)rnxPause(); else (void)rnxResume(); }
         if(sfx){ sfx->paused=paused.load(); sfx->trigger(Sfx::POP); }
         state=paused?PAUSED:(buffering?BUFFERING:PLAYING);
     }
-    std::string trackTitle(){ std::lock_guard<std::mutex> lk(metaMtx); return track; }
-    std::string error(){ std::lock_guard<std::mutex> lk(metaMtx); return lastErr; }
+    std::string trackTitle(){ if(remote.load()){std::lock_guard<std::mutex> lk(rstatMtx);return rstat.title;} std::lock_guard<std::mutex> lk(metaMtx); return track; }
+    std::string error(){ if(remote.load()){std::lock_guard<std::mutex> lk(rstatMtx);return rstat.err;} std::lock_guard<std::mutex> lk(metaMtx); return lastErr; }
     std::vector<std::pair<std::string,std::string>> hist(){ std::lock_guard<std::mutex> lk(metaMtx); return history; }
     void snapshot(std::vector<int16_t>& out){
         out.resize(N);
+        if(remote.load()){ if(R_FAILED(rnxGetSamples(out.data(),N))) std::fill(out.begin(),out.end(),0); return; }
         if(dev)SDL_LockAudioDevice(dev);
         if(mon.empty())for(auto& v:out)v=0;
         else for(int i=0;i<N;i++)out[i]=mon[(monPos+(size_t)i)%mon.size()];
@@ -4647,6 +4702,7 @@ pc.sub="Open a keepsake of this city";
                 char vb[8]; snprintf(vb,8,"%d%%",(int)lroundf(state.volume*100));
                 addSetting("Volume",vb,4);
                 addSetting("Mute",audio.sfx.muted.load()?"On":"Off",5);
+                addSetting("Background mode",state.bgMode?"On":"Off",6);
                 addHeader("CONTROLS");
                 addInfo("A select · B back","X favorite · Y random");
                 addInfo("− library · + search","hold − and + together: clean mode");
@@ -4671,6 +4727,8 @@ pc.sub="Open a keepsake of this city";
     loadIdSet("dead.txt",deadPlaces);
     loadIdSet("broken.txt",brokenCh);
     player.volume=state.volume;
+    gBgMode=state.bgMode;
+    if(state.bgMode) rnxStartService();
     audio.sfx.uiOn=state.uiSounds; audio.sfx.hissOn=state.pauseHiss;
     globe.places=&places; globe.buildGrid(); globe.initCache(ren);
     buildBackground(); gtaWorld.init(ren); audio.open(&player);
@@ -4885,6 +4943,29 @@ pc.sub="Open a keepsake of this city";
             }
         }
     }
+    float remotePollT=0;
+    void pollRemote(float dt){
+        if(player.tlsNote.exchange(false)) toast("HTTPS station — playing in-app (background: phase 2)",Pal::warm);
+        if(!player.remoteActive()) return;
+        remotePollT-=dt; if(remotePollT>0) return; remotePollT=0.2f;
+        RnxStatus status{};
+        if(R_FAILED(rnxGetStatus(&status))) return;
+        if(status.state==RNX_FAILED && (strstr(status.err,"https")||strstr(status.err,"TLS"))){
+            player.restartLocal(); player.tlsNote=true; return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(player.rstatMtx);
+            if(status.title[0] && strcmp(player.rstat.title,status.title)!=0) player.pushTrack(status.title);
+            player.rstat=status;
+        }
+        player.buffering=(status.state==RNX_BUFFERING);
+        player.paused=(status.state==RNX_PAUSED);
+        player.state = status.state==RNX_PLAYING?Player::PLAYING:
+                       status.state==RNX_BUFFERING?Player::BUFFERING:
+                       status.state==RNX_PAUSED?Player::PAUSED:
+                       status.state==RNX_FAILED?Player::FAILED:Player::STOPPED;
+        if(status.state==RNX_PLAYING && player.sfx) player.sfx->tuning=false;
+    }
     void openCity(const Place& p){
         if(cleanMode)return;
         if(citySlot.busy.load()){ cityWant=p; cityWantSet=true; }
@@ -4972,9 +5053,21 @@ stOnPlay(c);
         else if(id==3){ cycleSleep(); rebuildRows(true); return; }
         else if(id==4){
             state.volume=state.volume>=.99f?.2f:clampf(state.volume+.2f,0,1);
-            player.volume=state.volume; osdVol=1.6f;
+            player.volume=state.volume; osdVol=1.6f; player.remoteVolume();
         }
         else if(id==5){ audio.sfx.muted=!audio.sfx.muted.load(); }
+        else if(id==6){
+            state.bgMode=!state.bgMode; gBgMode=state.bgMode;
+            if(state.bgMode){
+                rnxStartService();
+                toast(gRnxReady?"Background ON — music survives games":"Background service not installed",
+                      gRnxReady?Pal::liveSoft:Pal::danger);
+            } else {
+                if(player.remoteActive()) player.stop();
+                rnxExit(); gRnxReady=false;
+                toast("Background OFF",Pal::dim);
+            }
+        }
         touchState(); audio.sfx.trigger(Sfx::POP); rebuildRows(true);
     }
     void activate(){
@@ -5037,7 +5130,7 @@ else if(r.kind==6)pcShow(curCity);
         rebuildRows(false); audio.sfx.trigger(Sfx::BACK);
     }
     void updateIdle(float dt){
-        pollJobs(); pollAsync();
+        pollJobs(); pollAsync(); pollRemote(dt);
         clockTimer-=dt; if(clockTimer<=0){clockTimer=1.f;refreshClocks();}
         if(player.state==Player::PLAYING){
             airAcc+=dt;
@@ -5059,7 +5152,7 @@ else if(r.kind==6)pcShow(curCity);
         t+=dt;
     }
     void update(float dt){
-        pollJobs(); pollAsync(); updateEQ(dt); sky.update(dt); cleanUpdate(dt);
+        pollJobs(); pollAsync(); pollRemote(dt); updateEQ(dt); sky.update(dt); cleanUpdate(dt);
         pcUpdate(dt);
         gtaUpdate(dt);
         gtaCarUpdate(dt);
@@ -5125,8 +5218,8 @@ if(!state.autoNight||cleanMode||homeMode||pcOpen||passportOpen||gtaMode)nightMod
         if(pad){
             float zl=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_TRIGGERLEFT)/32768.f;
             float zr=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_TRIGGERRIGHT)/32768.f;
-            if(zl>.3f){ player.volume=clampf(player.volume-.5f*dt,0,1); state.volume=player.volume; osdVol=1.6f; idleT=0; touchState(); }
-            if(zr>.3f){ player.volume=clampf(player.volume+.5f*dt,0,1); state.volume=player.volume; osdVol=1.6f; idleT=0; touchState(); }
+            if(zl>.3f){ player.volume=clampf(player.volume-.5f*dt,0,1); state.volume=player.volume; osdVol=1.6f; idleT=0; touchState(); player.remoteVolume(); }
+            if(zr>.3f){ player.volume=clampf(player.volume+.5f*dt,0,1); state.volume=player.volume; osdVol=1.6f; idleT=0; touchState(); player.remoteVolume(); }
         }
         globe.update(dt);
         panel=lerpf(panel,(screen!=SCR_GLOBE&&!homeMode)?1.f:0.f,1-powf(.00002f,dt));
@@ -7483,7 +7576,7 @@ void run(){
     gtaFreeTx2();
     gtaWorld.destroy();
     flagWorker[0].stop(); flagWorker[1].stop();
-    player.stop();
+    if(player.remoteActive()) player.detachRemote(); else player.stop();
     if(screenOff&&lblInit)lblSetCurrentBrightnessSetting(savedBrightness);
     if(lblInit){lblExit();lblInit=false;}
     audio.close();

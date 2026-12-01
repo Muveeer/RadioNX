@@ -10,10 +10,10 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 TARGET   := RadioNX
 BUILD    := build
-SOURCES  := src
+SOURCES  := src ipc
 ROMFS    := romfs
 ASSETS   := assets
-INCLUDES :=
+INCLUDES := ipc
 
 APP_TITLE   := RadioNX
 APP_AUTHOR  := Muveeer
