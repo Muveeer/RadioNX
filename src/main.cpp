@@ -1112,7 +1112,14 @@ struct Player {
                 p.bytes_per_sec = (p.seek_sec > 0 && p.byte_offset > 0)
                                   ? (p.byte_offset / p.seek_sec) : 16000;
             }
-            if (R_SUCCEEDED(rnxSetStationEx(cands[0].c_str(), &p))) {
+            std::string joined;
+            if (!p.flags) {
+                for (auto& s : cands) if (s.rfind("http://",0)==0) { if(!joined.empty()) joined+='\n'; joined+=s; }
+                for (auto& s : cands) if (s.rfind("http://",0)!=0) { if(!joined.empty()) joined+='\n'; joined+=s; }
+            } else {
+                for (size_t i=0;i<cands.size()&&i<4;i++){ if(i)joined+='\n'; joined+=cands[i]; }
+            }
+            if (R_SUCCEEDED(rnxSetStationEx(joined.c_str(), &p))) {
                 remote = true;
                 { std::lock_guard<std::mutex> lk(rstatMtx); rstat = RnxStatus{}; rstat.state = RNX_BUFFERING; }
                 buffering = true; paused = false; state = BUFFERING;
@@ -4950,7 +4957,7 @@ pc.sub="Open a keepsake of this city";
         remotePollT-=dt; if(remotePollT>0) return; remotePollT=0.2f;
         RnxStatus status{};
         if(R_FAILED(rnxGetStatus(&status))) return;
-        if(status.state==RNX_FAILED && (strstr(status.err,"https")||strstr(status.err,"TLS"))){
+        if(status.state==RNX_FAILED && (strstr(status.err,"tls")||strstr(status.err,"TLS")||strstr(status.err,"https"))){
             player.restartLocal(); player.tlsNote=true; return;
         }
         {

@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -27,19 +29,18 @@ void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// ---------------- состояние ----------------
 std::mutex g_mtx;
 std::atomic<bool> g_running{true};
 bool    g_paused    = false;
 bool    g_hasUrl    = false;
 u32     g_urlGen    = 0;
 char    g_url[256]  = {};
+char    g_urlList[1024] = {};
 float   g_volume    = 0.8f;
 u32     g_state     = RNX_STOPPED;
 u32     g_srcRate   = 48000;
 char    g_title[128]= {};
 char    g_err[96]   = {};
-// pseudo-live:
 u32     g_liveFlags = 0;
 s64     g_seekSec   = 0;
 s64     g_durSec    = 0;
@@ -51,9 +52,9 @@ void setErr(const char* e) {
     std::lock_guard<std::mutex> lk(g_mtx);
     snprintf(g_err, sizeof(g_err), "%s", e);
     g_state = RNX_FAILED;
+    logf("err: %s", e);
 }
 
-// ---------------- ring ----------------
 constexpr size_t RING_BYTES = 48000 * 2 * 2 * 2;
 std::mutex g_ringMtx;
 u8     g_ring[RING_BYTES];
@@ -84,7 +85,6 @@ bool ringWrite(const u8* d, size_t n, u32 generation) {
 }
 void ringClear() { std::lock_guard<std::mutex> lk(g_ringMtx); g_head = g_tail = g_used = 0; }
 
-// ---------------- монитор ----------------
 std::mutex g_monMtx;
 s16    g_mon[RNX_SAMPLES] = {};
 size_t g_monPos = 0;
@@ -100,7 +100,6 @@ void monitorWrite(const s16* stereo, size_t frames) {
     }
 }
 
-// ---------------- ресемплер ----------------
 struct Resamp {
     double step = 1.0, frac = 0.0;
     s16 pL = 0, pR = 0;
@@ -123,7 +122,6 @@ struct Resamp {
     }
 };
 
-// ---------------- HTTP + TLS + ICY + chunked ----------------
 struct HttpStream {
     int  sock = -1;
     bool tls = false;
@@ -156,11 +154,8 @@ bool parseUrl(const char* url, char* host, size_t hostSz, int* port, char* path,
 
 ssize_t rawRecv(HttpStream* hs, void* buf, size_t n) {
     if (hs->tls) {
-        u32 events = 0;
-        Result rc = sslConnectionPoll(&hs->conn, SslPollEvent_Read, &events, 5000);
-        if (R_FAILED(rc) || !(events & SslPollEvent_Read)) return -1;
         u32 got = 0;
-        rc = sslConnectionRead(&hs->conn, buf, (u32)n, &got);
+        Result rc = sslConnectionRead(&hs->conn, buf, (u32)n, &got);
         if (R_FAILED(rc)) return -1;
         return (ssize_t)got;
     }
@@ -262,7 +257,6 @@ bool containsIgnoreCase(const char* text, const char* search) {
     return false;
 }
 
-// TLS-обвязка поверх уже подключённого сокета. DoNotCloseSocket -> сокет закрываем сами.
 bool tlsSetup(HttpStream* hs, int sock, const char* host) {
     if (R_FAILED(sslCreateContext(&hs->ctx, SslVersion_Auto))) { setErr("tls ctx"); return false; }
     if (R_FAILED(sslContextCreateConnection(&hs->ctx, &hs->conn))) {
@@ -271,21 +265,21 @@ bool tlsSetup(HttpStream* hs, int sock, const char* host) {
     sslConnectionSetOption(&hs->conn, SslOptionType_DoNotCloseSocket, true);
     errno = 0;
     (void)socketSslConnectionSetSocketDescriptor(&hs->conn, sock);
-    if (errno != ENOENT) {   // ENOENT == ожидаемый -1 при DoNotCloseSocket
+    if (errno != ENOENT) {
         sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); setErr("tls fd"); return false;
     }
     sslConnectionSetHostName(&hs->conn, host, (u32)strlen(host) + 1);
     sslConnectionSetIoMode(&hs->conn, SslIoMode_Blocking);
+    sslConnectionSetIoTimeout(&hs->conn, 5000);   // [16.0.0+] все ssl-операции максимум 5 с
     if (R_FAILED(sslConnectionDoHandshake(&hs->conn, nullptr, nullptr, nullptr, 0))) {
         sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); setErr("tls handshake"); return false;
     }
-    sslConnectionSetIoMode(&hs->conn, SslIoMode_NonBlocking);   // чтение с poll-таймаутом
     hs->tls = true;
     return true;
 }
 
 bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
-    char current[256];
+    char current[512];
     snprintf(current, sizeof(current), "%s", url ? url : "");
 
     for (int hop = 0; hop < 6 && g_running; hop++) {
@@ -302,10 +296,18 @@ bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
         struct timeval timeout{5, 0};
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        if (connect(sock, resolved->ai_addr, resolved->ai_addrlen) < 0) {
-            freeaddrinfo(resolved); close(sock); setErr("connect fail"); return false;
-        }
+        int fl = fcntl(sock, F_GETFL, 0);
+        fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+        int cr = connect(sock, resolved->ai_addr, resolved->ai_addrlen);
         freeaddrinfo(resolved);
+        if (cr < 0) {
+            struct pollfd pfd; pfd.fd = sock; pfd.events = POLLOUT; pfd.revents = 0;
+            int pr = poll(&pfd, 1, 4000);
+            int soerr = 0; socklen_t sl = sizeof(soerr);
+            getsockopt(sock, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+            if (pr <= 0 || soerr != 0) { close(sock); setErr("connect fail"); return false; }
+        }
+        fcntl(sock, F_SETFL, fl);
 
         hs->sock = sock; hs->tls = false;
         hs->metaInt = 0; hs->untilMeta = 0; hs->chunked = false; hs->chunkRemain = 0; hs->chunkStart = true;
@@ -333,7 +335,7 @@ bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
         int code = 0;
         if (sscanf(line, "HTTP/%*s %d", &code) != 1) sscanf(line, "ICY %d", &code);
 
-        char location[256] = {}; int metaInt = 0; bool chunked = false;
+        char location[512] = {}; int metaInt = 0; bool chunked = false;
         while (readLine(hs, line, sizeof(line))) {
             if (line[0] == 0) break;
             if (!strncasecmp(line, "Location:", 9)) {
@@ -344,7 +346,7 @@ bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
         }
 
         if (code >= 300 && code < 400 && location[0]) {
-            char redirected[256];
+            char redirected[512];
             if (!strncmp(location, "http://", 7) || !strncmp(location, "https://", 8))
                 snprintf(redirected, sizeof(redirected), "%s", location);
             else if (location[0] == '/')
@@ -356,7 +358,7 @@ bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
             }
             httpClose(hs);
             snprintf(current, sizeof(current), "%s", redirected);
-            continue;   // Range сохраняется на каждом хопе
+            continue;
         }
         if (code != 200 && code != 206) { httpClose(hs); setErr(code ? "http error" : "bad status line"); return false; }
 
@@ -414,12 +416,11 @@ size_t onRead(void* ud, void* buf, size_t n) { return httpRead((HttpStream*)ud, 
 
 } // anonymous
 
-// ---------------- публичное ----------------
 void Init() {
     mkdir("sdmc:/switch/RadioNX", 0777);
     mkdir("sdmc:/switch/RadioNX/data", 0777);
     g_running = true; g_paused = false; g_hasUrl = false; g_urlGen = 0;
-    g_url[0] = 0; g_volume = 0.8f; g_state = RNX_STOPPED; g_srcRate = 48000;
+    g_url[0] = 0; g_urlList[0] = 0; g_volume = 0.8f; g_state = RNX_STOPPED; g_srcRate = 48000;
     g_title[0] = 0; g_err[0] = 0;
     g_liveFlags = 0; g_seekSec = 0; g_durSec = 0; g_bps = 0; g_byteOff = 0;
     ringClear();
@@ -446,8 +447,12 @@ void Stop();
 void SetUrlEx(const char* url, size_t len, const RnxStationParams* p) {
     if (!url || len == 0) { Stop(); return; }
     std::lock_guard<std::mutex> lk(g_mtx);
-    if (len > 255) len = 255;
-    memcpy(g_url, url, len); g_url[len] = 0;
+    if (len > 1023) len = 1023;
+    memcpy(g_urlList, url, len); g_urlList[len] = 0;
+    const char* nl = strchr(g_urlList, '\n');
+    size_t pl = nl ? (size_t)(nl - g_urlList) : len;
+    if (pl > 255) pl = 255;
+    memcpy(g_url, g_urlList, pl); g_url[pl] = 0;
     g_hasUrl = true; g_paused = false; g_urlGen++;
     g_title[0] = 0; g_err[0] = 0; g_state = RNX_BUFFERING;
     g_liveFlags = p ? p->flags : 0;
@@ -463,7 +468,7 @@ void SetUrl(const char* url, size_t len) { SetUrlEx(url, len, nullptr); }
 void Stop() {
     std::lock_guard<std::mutex> lk(g_mtx);
     g_hasUrl = false; g_urlGen++; g_state = RNX_STOPPED; g_title[0] = 0;
-    g_liveFlags = 0; g_byteOff = 0;
+    g_liveFlags = 0; g_byteOff = 0; g_urlList[0] = 0;
     ringClear();
 }
 void Pause()  { std::lock_guard<std::mutex> lk(g_mtx); g_paused = true;  g_state = RNX_PAUSED; }
@@ -473,7 +478,8 @@ void Resume() {
     g_paused = false; g_state = buffered ? RNX_PLAYING : RNX_BUFFERING;
 }
 void SetVolume(float v) {
-    if (v < 0) v = 0; if (v > 1) v = 1;
+    if (v < 0) v = 0;
+    if (v > 1) v = 1;
     std::lock_guard<std::mutex> lk(g_mtx); g_volume = v;
     audoutSetAudioOutVolume(v);
 }
@@ -495,33 +501,56 @@ void GetSamples(s16* out, size_t n) {
 void NetThread(void*) {
     static s16 inbuf[1152 * 2];
     static s16 outbuf[1152 * 8 * 2];
-    static drmp3 mp3;                 // ~31 KB — только BSS, не стек
+    static drmp3 mp3;
     u32 lastGen = 0xFFFFFFFFu;
     s64 byteOff = 0;
     u64 startTick = 0;
+    int ci = 0;
 
     while (g_running) {
-        char url[256]; u32 gen; bool has, paused;
+        char list[1024]; u32 gen; bool has, paused;
         u32 liveFlags; s64 seekSec, durSec, bps, initByte;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
             gen = g_urlGen; has = g_hasUrl; paused = g_paused;
-            memcpy(url, g_url, sizeof(url));
+            memcpy(list, g_urlList, sizeof(list));
             liveFlags = g_liveFlags; seekSec = g_seekSec; durSec = g_durSec; bps = g_bps; initByte = g_byteOff;
         }
         if (!has) { svcSleepThread(50'000'000); continue; }
         if (paused) { svcSleepThread(40'000'000); continue; }
-        if (gen != lastGen) { lastGen = gen; byteOff = initByte; startTick = armGetSystemTick(); }
+        if (gen != lastGen) { lastGen = gen; byteOff = initByte; startTick = armGetSystemTick(); ci = 0; }
+
+        char urls[4][256]; int nurl = 0;
+        {
+            char* p = list;
+            while (nurl < 4) {
+                char* nl = strchr(p, '\n');
+                if (nl) *nl = 0;
+                if (*p) { snprintf(urls[nurl], 256, "%s", p); nurl++; }
+                if (!nl) break;
+                p = nl + 1;
+            }
+        }
+        if (nurl == 0) { svcSleepThread(50'000'000); continue; }
 
         HttpStream hs;
-        if (!httpOpen(url, &hs, byteOff)) { svcSleepThread(1'000'000'000); continue; }
+        bool opened = false;
+        for (int a = 0; a < nurl && g_running; a++) {
+            int idx = (ci + a) % nurl;
+            s64 off = (idx == 0) ? byteOff : 0;
+            if (httpOpen(urls[idx], &hs, off)) { opened = true; ci = idx; break; }
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (g_urlGen != gen) break;
+        }
+        if (!opened) { ci = (ci + 1) % nurl; svcSleepThread(1'000'000'000); continue; }
+
         if (!drmp3_init(&mp3, onRead, nullptr, nullptr, nullptr, &hs, nullptr)) {
-            httpClose(&hs); setErr("mp3 init fail"); svcSleepThread(1'000'000'000); continue;
+            httpClose(&hs); setErr("mp3 init fail"); ci = (ci + 1) % nurl; svcSleepThread(1'000'000'000); continue;
         }
         u32 srcRate = mp3.sampleRate; int srcCh = mp3.channels;
         Resamp rs; rs.init(srcRate);
         { std::lock_guard<std::mutex> lk(g_mtx); g_srcRate = srcRate; }
-        logf("stream ok: %u Hz %d ch icy=%d tls=%d off=%lld", srcRate, srcCh, hs.metaInt, (int)hs.tls, (long long)byteOff);
+        logf("stream ok: %u Hz %d ch icy=%d tls=%d ci=%d off=%lld", srcRate, srcCh, hs.metaInt, (int)hs.tls, ci, (long long)byteOff);
 
         while (g_running) {
             {
@@ -531,7 +560,7 @@ void NetThread(void*) {
             }
             if (paused) { svcSleepThread(40'000'000); continue; }
             u64 n = drmp3_read_pcm_frames_s16(&mp3, 1152, inbuf);
-            if (n == 0) break;   // EOF/обрыв
+            if (n == 0) break;
             size_t of = rs.run(inbuf, (size_t)n, srcCh, outbuf, 1152 * 8);
             if (!ringWrite((const u8*)outbuf, of * 4, gen)) break;
             monitorWrite(outbuf, of);
@@ -546,7 +575,6 @@ void NetThread(void*) {
             if (g_running && g_urlGen == gen && g_hasUrl && !g_paused) {
                 g_state = RNX_BUFFERING;
                 if ((liveFlags & 1) && durSec > 0 && bps > 0) {
-                    // pseudo-live: новая позиция = (seek + elapsed) % dur, byte = sec * size/len
                     u64 elapsed = (armGetSystemTick() - startTick) / 19200000ULL;
                     s64 ns = (seekSec + (s64)elapsed) % durSec;
                     if (ns > durSec - 15) ns = 0;
@@ -555,7 +583,7 @@ void NetThread(void*) {
                 }
             }
         }
-        if (!wrap) svcSleepThread(300'000'000);   // обычный поток: пауза перед reconnect
+        if (!wrap) svcSleepThread(300'000'000);
     }
 }
 
