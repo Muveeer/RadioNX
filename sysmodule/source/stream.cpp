@@ -125,6 +125,7 @@ struct Resamp {
 struct HttpStream {
     int  sock = -1;
     bool tls = false;
+    bool tlsNonBlock = false;
     SslContext ctx{};
     SslConnection conn{};
     int  metaInt = 0, untilMeta = 0;
@@ -154,6 +155,21 @@ bool parseUrl(const char* url, char* host, size_t hostSz, int* port, char* path,
 
 ssize_t rawRecv(HttpStream* hs, void* buf, size_t n) {
     if (hs->tls) {
+        if (hs->tlsNonBlock) {
+            u64 t0 = armGetSystemTick();
+            for (;;) {
+                if (!g_running) return -1;
+                u32 got = 0;
+                Result rc = sslConnectionRead(&hs->conn, buf, (u32)n, &got);
+                if (R_FAILED(rc)) return -1;
+                if (got > 0) return (ssize_t)got;
+                u32 ev = 0;
+                rc = sslConnectionPoll(&hs->conn, SslPollEvent_Read, &ev, 200);
+                if (R_FAILED(rc)) return -1;
+                if (armGetSystemTick() - t0 > 5ULL * 19'200'000ULL) return -1;
+                svcSleepThread(10'000'000);
+            }
+        }
         u32 got = 0;
         Result rc = sslConnectionRead(&hs->conn, buf, (u32)n, &got);
         if (R_FAILED(rc)) return -1;
@@ -270,9 +286,26 @@ bool tlsSetup(HttpStream* hs, int sock, const char* host) {
     }
     sslConnectionSetHostName(&hs->conn, host, (u32)strlen(host) + 1);
     sslConnectionSetIoMode(&hs->conn, SslIoMode_Blocking);
-    sslConnectionSetIoTimeout(&hs->conn, 5000);   // [16.0.0+] все ssl-операции максимум 5 с
-    if (R_FAILED(sslConnectionDoHandshake(&hs->conn, nullptr, nullptr, nullptr, 0))) {
-        sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); setErr("tls handshake"); return false;
+    Result torc = sslConnectionSetIoTimeout(&hs->conn, 5000);   // [16.0.0+]
+    if (R_FAILED(torc)) {
+        // FW<16: handshake в NonBlocking с poll-циклом, максимум 8 с
+        sslConnectionSetIoMode(&hs->conn, SslIoMode_NonBlocking);
+        u64 t0 = armGetSystemTick();
+        for (;;) {
+            if (!g_running) { sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); return false; }
+            Result hr = sslConnectionDoHandshake(&hs->conn, nullptr, nullptr, nullptr, 0);
+            if (R_SUCCEEDED(hr)) break;
+            if (armGetSystemTick() - t0 > 8ULL * 19'200'000ULL) {
+                sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); setErr("tls handshake timeout"); return false;
+            }
+            u32 ev = 0;
+            sslConnectionPoll(&hs->conn, SslPollEvent_Read | SslPollEvent_Write, &ev, 100);
+        }
+        hs->tlsNonBlock = true;
+    } else {
+        if (R_FAILED(sslConnectionDoHandshake(&hs->conn, nullptr, nullptr, nullptr, 0))) {
+            sslConnectionClose(&hs->conn); sslContextClose(&hs->ctx); setErr("tls handshake"); return false;
+        }
     }
     hs->tls = true;
     return true;
@@ -309,7 +342,7 @@ bool httpOpen(const char* url, HttpStream* hs, s64 rangeStart) {
         }
         fcntl(sock, F_SETFL, fl);
 
-        hs->sock = sock; hs->tls = false;
+        hs->sock = sock; hs->tls = false; hs->tlsNonBlock = false;
         hs->metaInt = 0; hs->untilMeta = 0; hs->chunked = false; hs->chunkRemain = 0; hs->chunkStart = true;
 
         if (https && !tlsSetup(hs, sock, host)) { close(sock); hs->sock = -1; return false; }
@@ -430,6 +463,7 @@ void Init() {
 void Shutdown() { g_running = false; }
 bool ShouldRun() { return g_running; }
 bool IsPaused() { std::lock_guard<std::mutex> lk(g_mtx); return g_paused; }
+u32 State() { std::lock_guard<std::mutex> lk(g_mtx); return g_state; }
 bool RingReady() {
     const bool ready = ringUsed() > 8192 * 2;
     if (ready) { std::lock_guard<std::mutex> lk(g_mtx); if (g_state == RNX_BUFFERING) g_state = RNX_PLAYING; }

@@ -15,6 +15,7 @@ namespace engine {
     void Shutdown();
     bool ShouldRun();
     bool IsPaused();
+    u32 State();
     bool RingReady();
     size_t RingRead(u8* dst, size_t want);
     void NetThread(void*);
@@ -86,6 +87,7 @@ void AudioThread(void*) {
         g_buf[i].next = nullptr;
     }
     bool started = false;
+    u64 idleSince = 0;
     while (engine::ShouldRun()) {
         if (!started) {
             if (!engine::RingReady()) { svcSleepThread(20'000'000); continue; }
@@ -97,7 +99,7 @@ void AudioThread(void*) {
                 if (R_FAILED(audoutAppendAudioOutBuffer(&g_buf[i]))) { ok = false; break; }
             }
             if (!ok || R_FAILED(audoutStartAudioOut())) break;
-            started = true;
+            started = true; idleSince = 0;
         }
         AudioOutBuffer* b = nullptr; u32 released = 0;
         if (R_FAILED(audoutWaitPlayFinish(&b, &released, UINT64_MAX))) break;
@@ -105,6 +107,13 @@ void AudioThread(void*) {
         if (got < POOL_BYTES) memset((u8*)b->buffer + got, 0, POOL_BYTES - got);
         b->data_size = POOL_BYTES; b->next = nullptr;
         if (R_FAILED(audoutAppendAudioOutBuffer(b))) break;
+        if (engine::State() == RNX_STOPPED && got == 0) {
+            if (idleSince == 0) idleSince = armGetSystemTick();
+            else if (armGetSystemTick() - idleSince > 2ULL * 19'200'000ULL) {
+                audoutStopAudioOut();
+                started = false; idleSince = 0;
+            }
+        } else idleSince = 0;
     }
     audoutStopAudioOut();
 }

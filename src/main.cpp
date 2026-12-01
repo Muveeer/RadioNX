@@ -103,18 +103,36 @@ static Vec3 ll2v(float lon,float lat){
 }
 static std::atomic<bool> gQuit{false};
 static std::atomic<bool> gBgMode{false};
-static bool gRnxReady = false;
-static void rnxStartService(){
-    (void)rnxLaunchService();
-    for(int i=0;i<40;i++){
-        if(R_SUCCEEDED(rnxInitialize())){
-            u32 version=0;
-            if(R_SUCCEEDED(rnxGetApiVersion(&version)) && version==RNX_API_VERSION){ gRnxReady=true; return; }
-            rnxExit();
+static std::atomic<bool> gRnxReady{false};
+static std::atomic<int>  gRnxState{0};   // 0=off 1=starting 2=ready 3=not installed 4=API mismatch
+static std::thread       gRnxThread;
+static std::atomic<bool> gRnxCancel{false};
+
+static void rnxJoinStarter(){ if(gRnxThread.joinable()) gRnxThread.join(); }
+
+static void rnxStartServiceAsync(){
+    if(gRnxState.load()==1 || gRnxReady.load()) return;
+    rnxJoinStarter();
+    gRnxCancel=false; gRnxState=1;
+    gRnxThread=std::thread([]{
+        Result lrc=rnxLaunchService();
+        { char b[64]; snprintf(b,sizeof(b),"rnx: launch rc=0x%x",(unsigned)lrc); logLine(b); }
+        bool connected=false; u32 gotVer=0;
+        for(int i=0;i<25 && !gRnxCancel.load();i++){
+            if(R_SUCCEEDED(rnxInitialize())){
+                connected=true; u32 v=0;
+                if(R_SUCCEEDED(rnxGetApiVersion(&v))){
+                    gotVer=v;
+                    if(v==RNX_API_VERSION){ gRnxReady=true; gRnxState=2; logLine("rnx: ready"); return; }
+                }
+                rnxExit();
+            }
+            svcSleepThread(100'000'000);
         }
-        svcSleepThread(100'000'000);
-    }
-    gRnxReady=false;
+        gRnxReady=false; gRnxState=connected?4:3;
+        { char b[80]; snprintf(b,sizeof(b),"rnx: fail st=%d ver=%u want=%u",
+            gRnxState.load(),gotVer,(unsigned)RNX_API_VERSION); logLine(b); }
+    });
 }
 
 namespace Pal {
@@ -1076,6 +1094,13 @@ struct Player {
     bool remoteActive() const { return remote.load(); }
     void remoteVolume(){ if(remote.load()) (void)rnxSetVolume(volume.load()); }
     void detachRemote(){ if(remote.load()){ remote=false; rnxExit(); } }
+    void adoptRemote(const RnxStatus& s){
+        remote=true;
+        { std::lock_guard<std::mutex> lk(rstatMtx); rstat=s; }
+        buffering=(s.state==RNX_BUFFERING); paused=(s.state==RNX_PAUSED);
+        state = s.state==RNX_PLAYING?PLAYING:(s.state==RNX_PAUSED?PAUSED:BUFFERING);
+        if(sfx){ sfx->tuning=(state==BUFFERING); sfx->paused=paused.load(); }
+    }
     void restartLocal(){
         if(remote.load()) (void)rnxStop();
         remote=false;
@@ -4735,7 +4760,7 @@ pc.sub="Open a keepsake of this city";
     loadIdSet("broken.txt",brokenCh);
     player.volume=state.volume;
     gBgMode=state.bgMode;
-    if(state.bgMode) rnxStartService();
+    if(state.bgMode) rnxStartServiceAsync();
     audio.sfx.uiOn=state.uiSounds; audio.sfx.hissOn=state.pauseHiss;
     globe.places=&places; globe.buildGrid(); globe.initCache(ren);
     buildBackground(); gtaWorld.init(ren); audio.open(&player);
@@ -4950,13 +4975,44 @@ pc.sub="Open a keepsake of this city";
             }
         }
     }
-    float remotePollT=0;
+    float remotePollT=0; int rnxIoFails=0; int lastRnxState=0;
     void pollRemote(float dt){
         if(player.tlsNote.exchange(false)) toast("HTTPS station — playing in-app (background: phase 2)",Pal::warm);
+        int st=gRnxState.load();
+        if(st!=lastRnxState){
+            lastRnxState=st;
+            if(st==2){
+                toast("Background ON — music survives games",Pal::liveSoft);
+                if(!player.remoteActive()){
+                    RnxStatus s{};
+                    if(player.state==Player::STOPPED && R_SUCCEEDED(rnxGetStatus(&s)) &&
+                       s.url[0] && (s.state==RNX_PLAYING||s.state==RNX_BUFFERING||s.state==RNX_PAUSED)){
+                        player.adoptRemote(s);
+                        now=Now{"bg:remote", s.title[0]?s.title:"Background radio","Background mode","","Background","",s.url,0.f,0.f,0,false,true};
+                        nowGta=false; failNotified=false; tuneAnim=0;
+                    } else if(player.state!=Player::STOPPED && !player.cands.empty()){
+                        player.startList(player.cands,player.candOffsets,player.candSeekSec);
+                    }
+                }
+            }
+            else if(st==3) toast("Background service not installed",Pal::danger);
+            else if(st==4) toast("Background: update sysmodule (API mismatch)",Pal::danger);
+        }
         if(!player.remoteActive()) return;
         remotePollT-=dt; if(remotePollT>0) return; remotePollT=0.2f;
         RnxStatus status{};
-        if(R_FAILED(rnxGetStatus(&status))) return;
+        if(R_FAILED(rnxGetStatus(&status))){
+            if(++rnxIoFails>=10){
+                rnxIoFails=0;
+                bool hadCands=!player.cands.empty();
+                player.detachRemote();
+                gRnxReady=false; gRnxState=3;
+                if(hadCands) player.restartLocal(); else player.stop();
+                toast("Background service lost — playing in-app",Pal::danger);
+            }
+            return;
+        }
+        rnxIoFails=0;
         if(status.state==RNX_FAILED && (strstr(status.err,"tls")||strstr(status.err,"TLS")||strstr(status.err,"https"))){
             player.restartLocal(); player.tlsNote=true; return;
         }
@@ -5066,12 +5122,13 @@ stOnPlay(c);
         else if(id==6){
             state.bgMode=!state.bgMode; gBgMode=state.bgMode;
             if(state.bgMode){
-                rnxStartService();
-                toast(gRnxReady?"Background ON — music survives games":"Background service not installed",
-                      gRnxReady?Pal::liveSoft:Pal::danger);
+                rnxStartServiceAsync();
+                toast("Background: starting service…",Pal::warm);
             } else {
+                gRnxCancel=true; rnxJoinStarter();
                 if(player.remoteActive()) player.stop();
-                rnxExit(); gRnxReady=false;
+                if(gRnxReady.load()) (void)rnxQuit();
+                rnxExit(); gRnxReady=false; gRnxState=0;
                 toast("Background OFF",Pal::dim);
             }
         }
@@ -7583,6 +7640,7 @@ void run(){
     gtaFreeTx2();
     gtaWorld.destroy();
     flagWorker[0].stop(); flagWorker[1].stop();
+    gRnxCancel=true; rnxJoinStarter();
     if(player.remoteActive()) player.detachRemote(); else player.stop();
     if(screenOff&&lblInit)lblSetCurrentBrightnessSetting(savedBrightness);
     if(lblInit){lblExit();lblInit=false;}
